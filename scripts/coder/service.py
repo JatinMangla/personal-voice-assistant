@@ -490,6 +490,9 @@ class Coder:
                 f"{self.index.vector_coverage():.0%} with meaning vectors. Coder: {link}. Folders: "
                 + ", ".join(str(r) for r in self.index.roots))
         text += self.client.warning_line() if self.client else ""   # link_status() just refreshed it
+        if getattr(self.client, "rerank_failed", ""):
+            text += (f"\nThe reranker is loaded but failing ({self.client.rerank_failed}): searches "
+                     "are ranked without it. The Kaggle log names the error.")
         if ratings:
             text += "\nAnswers: " + "; ".join(
                 f"{task} {v['answers']} (good {v['good']}, bad {v['bad']})" for task, v in sorted(ratings.items()))

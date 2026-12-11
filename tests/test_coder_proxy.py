@@ -140,6 +140,19 @@ def test_rerank_without_reranker_and_when_it_crashes(ollama, state):
         assert r.status_code == status
 
 
+def test_a_failed_rerank_names_the_error_in_the_log_but_never_the_message(ollama, state, capsys):
+    """A run where every rerank failed printed only "500" and said nothing about why."""
+    def crash(q, docs):
+        raise RuntimeError("secret-looking text from the code being ranked")
+    app = coder_proxy.create_app(KEY, "http://o.test", state, rerank=crash,
+                                 transport=httpx.MockTransport(ollama))
+    r = TestClient(app).post("/rerank", headers=auth(), json={"query": "q", "documents": ["a", "b"]})
+    out = capsys.readouterr().out
+    assert r.status_code == 500 and r.json()["error"] == "rerank failed: RuntimeError"
+    assert "RuntimeError" in out and "2 docs" in out
+    assert "secret-looking" not in out and "secret-looking" not in r.text
+
+
 def test_big_request_is_refused(client):
     r = client.post("/api/chat", headers={**auth(), "Content-Length": str(config.CODER_MAX_BODY_BYTES + 1)},
                     content=b"{}")

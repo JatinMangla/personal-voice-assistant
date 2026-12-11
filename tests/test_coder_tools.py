@@ -169,6 +169,23 @@ def test_rerank_scores_are_validated():
     assert c.rerank("q", ["only one"]) is None
 
 
+def test_a_reranker_that_is_loaded_but_failing_is_remembered_and_reported(repo, tmp_path):
+    """Kaggle, 2026-12-11: /rerank answered 500 on every call for a whole run and NOTHING on this
+    side said so -- search just quietly used its own order."""
+    c = client_with(lambda r: httpx.Response(500, json={"error": "rerank failed: RuntimeError"}))
+    assert c.rerank("q", ["a", "b"]) is None
+    assert c.rerank_failed == "RuntimeError"
+    assert not c._rerank_missing                  # a 500 is not a 503: keep asking, it may recover
+    coder = make(repo, tmp_path, c)
+    assert "reranker is loaded but failing (RuntimeError)" in coder.status()
+
+
+def test_a_rerank_error_without_a_usable_type_still_says_something():
+    c = client_with(lambda r: httpx.Response(502, text="<html>bad gateway</html>"))
+    assert c.rerank("q", ["a"]) is None
+    assert c.rerank_failed == "HTTP 502"
+
+
 def test_from_env(monkeypatch):
     assert CoderClient.from_env() is None
     monkeypatch.setenv("CODER_URL", "https://x.ngrok.test/")
@@ -218,6 +235,53 @@ def test_low_confidence_answers_are_not_cached(repo, tmp_path):
     assert coder.cache.get("ask_repo", "which meter stops the start?") is None
     assert "cached" not in coder.ask_repo("which meter stops the start?")
     assert len(fake.chats) == 2
+
+
+# --- the model announcing instead of answering (measured on Kaggle, 2026-12-11) ----------------
+# The live 30B returned {"answer": "I'll trace a spoken turn in Jarvis ...", "refs": [...6 refs]}
+# with done_reason "stop": the required fields were satisfied, so it stopped. 0/10 on the trace
+# question, three passes running, and the refs were left to carry the content.
+ANNOUNCED = {"answer": "I'll trace a spoken turn in Jarvis from audio arrival to the first sentence.",
+             "refs": ["src/budget.py:1-6"], "confidence": "high"}
+
+
+def test_an_announcement_is_told_apart_from_a_short_real_answer():
+    assert tasks.is_announcement(ANNOUNCED["answer"])
+    assert tasks.is_announcement("Let me look at how the budget guard works.")
+    assert tasks.is_announcement("  I will walk through the pairing flow.  ")
+    # A real answer must never be retried, however short, and length alone must not condemn one.
+    assert not tasks.is_announcement("start_blocker returns the first meter that is used up.")
+    assert not tasks.is_announcement("It is set in src/config.py:72.")
+    assert not tasks.is_announcement("")
+    assert not tasks.is_announcement("I'll explain each step. " + "x" * 400)
+
+
+def test_the_prompt_tells_the_model_the_answer_field_is_all_the_reader_sees(repo, tmp_path):
+    fake = FakeClient([ANSWER])
+    make(repo, tmp_path, fake).ask_repo("which meter stops the start?")
+    sent = "".join(m["content"] for m in fake.chats[0])
+    assert "the whole answer" in sent and "refs" in sent
+
+
+def test_ask_retries_once_when_the_model_only_announced(repo, tmp_path):
+    fake = FakeClient([ANNOUNCED, ANSWER])
+    out = make(repo, tmp_path, fake).ask_repo("trace which meter stops the start, step by step")
+    assert "first meter that is used up" in out and "I'll trace" not in out
+    assert len(fake.chats) == 2                                   # exactly one corrective round
+    assert "only said what you were about to do" in fake.chats[1][-1]["content"]
+
+
+def test_a_real_answer_is_never_retried(repo, tmp_path):
+    fake = FakeClient([ANSWER])
+    make(repo, tmp_path, fake).ask_repo("which meter stops the start?")
+    assert len(fake.chats) == 1                                   # no second call, no extra GPU time
+
+
+def test_the_announcement_is_kept_when_the_retry_announces_too(repo, tmp_path):
+    """Two rounds is the cap: the answer may be poor, but it is never empty and never a third call."""
+    fake = FakeClient([ANNOUNCED, ANNOUNCED])
+    out = make(repo, tmp_path, fake).ask_repo("trace which meter stops the start, step by step")
+    assert "I'll trace" in out and len(fake.chats) == 2
 
 
 def test_ask_repo_offline_returns_the_closest_code(repo, tmp_path):

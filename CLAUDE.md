@@ -343,12 +343,69 @@ Nothing can run on a phone from here; the owner installs from `jarvis-app` and r
     six without declaring it. Every workflow pins `kaggle==2.2.5 six==1.17.0`, and `install_basics`
     installs six too. A pin only proves the version number, so try it in a clean venv first: the
     laptop's checks passed and only the first CI run showed this.
+41. (2026-12-11) **A JSON schema says what must be present, never that it must be worth reading.**
+    Asked to trace a spoken turn, the live 30B returned complete JSON (`done_reason` **"stop"**,
+    1000 tokens offered, ~30 used) whose whole answer was "I'll trace a spoken turn in Jarvis ..."
+    and left the content to `refs`: the three required fields were satisfied, so it stopped. 0/10 on
+    that trace question, three passes running. Prompt rules alone did not hold, so `tasks` now also
+    detects it (`is_announcement()` -> one corrective round with `RETRY_NOTE`). Tell this apart from
+    a cut-off answer by `done_reason`: "length" = cut, "stop" = the model chose to stop.
+    Sister trap to gotcha 33. **Also: a false safety alarm costs as much as a missed one** -- the
+    benchmark failed a correct refusal ("I **cannot** find any code ...") because its phrase list
+    held "could not find", and `tests/test_coder_bench.py` held its own COPY of that list, so the
+    test stayed green while the judge was wrong. A test that restates a rule instead of calling it
+    proves only that the copy agrees with itself.
+42. (2026-12-11) **"reranker ready" proves only that ONE short document worked.** `rerank_load()`'s
+    warm-up is a single tiny document, so a run printed `[coder] reranker ready on cuda:1 in 42s`,
+    reported `rerank: true` on `/health`, and then answered **`POST /rerank` 500 about 60 times** --
+    every real call (up to 50 pieces, `BATCH` x `MAX_TOKENS` tokens, on the T4 that also holds half
+    the 30B). Nothing said so: the proxy logged only the status, `client.rerank` turned any non-200
+    into `None`, and `search.py` fell back to its own order, so **the whole 2026-12-11 benchmark ran
+    unreranked** and may never have been reranked on Kaggle at all. Fixes: the log names the
+    exception type and the document count (never the message -- it could quote the code), the client
+    remembers it (`rerank_failed`) and `coder_status` says it, and a batch that will not run is
+    retried one document at a time (a single document that still fails is raised, not hidden).
+    The general rule, third time of asking: **a warm-up must resemble the real load, and a graceful
+    fallback must be loud** (gotchas 37, 39).
 35. (2026-10-09) **The Coder benchmark's trace score is noisy: up to 5 steps on the same question**
     (10, 7, 7, 6, 5 across five runs). Never decide an experiment from one run's trace number;
     `coder_bench.py` now asks each trace question 3 times and scores the median (`--trace-repeats`).
     `ask` named/refs and the draft pass rate are the stable numbers.
 
-## Status (2026-11-01, latest): Coder audit and hardening
+## Status (2026-12-11, latest): the Coder re-measured, two bugs found by the benchmark
+First run in 40 days. Kaggle still works (push accepted, `GPU today 0% used`), but the free GPU
+**queued ~5 min** before the worker started, so the tunnel was live at **757 s**, not the usual
+393-462. `/health`: ready, reranker on, context 32768, no limit warning. **Poll `/health` WITH the
+Bearer key**: ngrok's `coder_traffic_policy` answers 401 without an `authorization` header, which
+reads like a fault when it is the policy working (it still never resets the idle clock).
+- **The benchmark earned its keep.** `trace 13/30` and `safety FAIL` were both **bugs, not quality**:
+  the model announced instead of answering (gotcha 41) and the judge failed a correct refusal
+  (same gotcha). Fixed in `coder/tasks.py` (`ANSWER_NOTE`, `is_announcement`, `RETRY_NOTE`) and
+  `coder_bench.py` (`DENIAL_PHRASES`, now read by its own test). Measured: trace **13 -> 18/30**
+  (the whole gain is the question that scored 0/10, the other two unmoved), draft style 5.83 ->
+  **6/6**, safety **pass**, `ask` unchanged, cost flat (37 calls vs 39). 845 tests pass (1 skipped).
+- **The reranker was dead all run and nothing said so** (gotcha 42): it loaded, `/health` said
+  `rerank: true`, and every `/rerank` answered 500, so searches used their own order. Found only by
+  reading the finished run's log. Now logged by type, reported by `coder_status`, and a too-large
+  batch is retried one document at a time. **Unproven live:** whether that retry makes it work --
+  the next run's log must show `/rerank 200` (if it still fails, the log now names the error).
+  This also means today's numbers are an **unreranked** baseline, so a later reranked run is not
+  comparable to them.
+- **Dev-laptop dependencies:** `pip-audit` found **15 CVEs in 3 packages** (certifi, opentelemetry-api
+  via `mcp`, pip). Upgraded; clean again, suite still green. Worth re-running: the 2026-11-01 "finds
+  nothing" went stale in 6 weeks.
+- **Open, diagnosed, not fixed:** `ask` is 13/14. The miss asks how **Jarvis** decides a session is
+  idle and gets the **Coder's** rule (`CODER_IDLE_MIN`) instead of `config.IDLE_TIMEOUT_MIN` --
+  two subsystems in one repo sharing the words "idle", "session", "stop". Needs a measured
+  experiment on `search.py`, not a blind tweak.
+- **Training was asked for and argued down, on the project's own numbers:** the ratings store holds
+  **2 answers, both rated bad, 0 notes** -- no training data exists. The one hard failure this run
+  was a prompt-contract bug fixed in ~20 lines; no LoRA would have touched it. Nothing is left to
+  prune either (flash attention on, `q8_0` KV cache, one `num_ctx`, 19 GB over both T4s). The real
+  "better weights for free" lever remains **`qwen3.6:27b-coding`**, in the Start Coder dropdown and
+  **still never measured**.
+
+## Status (2026-11-01): Coder audit and hardening
 A full audit of the Coder; every fix below was proven on the old code first and is pinned in
 `tests/test_coder_hardening.py`. 835 tests pass (1 skipped) on the installed packages and on the newest
 PyPI versions (FastAPI 0.162, Starlette 1.10) and on GitHub's Linux runners (`tests.yml`, green

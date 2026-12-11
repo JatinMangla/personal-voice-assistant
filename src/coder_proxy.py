@@ -276,7 +276,9 @@ def create_app(key: str, ollama_url: str, state: ProxyState, rerank=None, transp
         try:
             scores = await asyncio.get_running_loop().run_in_executor(None, rerank, query, docs)
         except Exception as e:  # the answer is only a better order; never fail the call hard
-            log("POST", "/rerank", 500, started, 0)
+            # The type name (never the message: it could quote code) goes in the log too. Without it
+            # a run where EVERY rerank failed printed only "500" 60 times and said nothing about why.
+            log("POST", f"/rerank ({type(e).__name__}, {len(docs)} docs)", 500, started, 0)
             return JSONResponse({"error": f"rerank failed: {type(e).__name__}"}, 500)
         finally:
             state.end(background)

@@ -655,3 +655,83 @@ reading of that test said "False": `idle_seconds` dropped back to 0. Watching it
 vector count showed why (the laptop's pre-compute batches were in flight), and the criterion was
 what was wrong, not the fix. The `pip` conflict lines at 17 s are Kaggle's own packages (Colab,
 moviepy, bigframes), unrelated to this project.
+
+---
+
+## 2026-12-11: the Coder re-measured, and the benchmark earned its keep twice
+
+**Request:** start the Coder, check it is healthy, confirm Kaggle still works, and "train model with
+current standard of security, optimization, harness, guardrails, evals, remove extra weights".
+
+**Started and healthy.** `Start Coder` pushed kernel version 6 (`GPU today 0% used`). Kaggle's free
+GPU **queued about 5 minutes** before the worker ran, so the tunnel answered at **757 s**, against
+393-462 s in earlier runs; the queue is the difference, not the start-up. `/health`: ready, reranker
+on, context 32768, `limit_warning: null`. One trap worth remembering: a bare `/health` poll returns
+**401**, because ngrok's `coder_traffic_policy` denies any request with no `authorization` header.
+It looks exactly like a broken run. Poll with the Bearer key (it still never resets the idle clock).
+A live `ask_repo` was right in ~10 s, with refs verified line by line against the real files.
+
+**Training: asked for, argued down, on this project's own numbers.** The ratings store holds **two
+answers, both rated bad, and no notes**: there is no training data to fine-tune on. The 30B is
+mixture-of-experts and gotcha 7 already records a fine-tuned Qwen3.5 refusing to load in Ollama, so
+training realistically means dropping to the 14B -- trading a *measured* 3x writing-speed loss for an
+*unmeasured* style gain, at 2-4 GPU hours per attempt out of ~4.3 a day. "Remove extra weights" has
+no room left either: flash attention is on, the KV cache is `q8_0`, one fixed `num_ctx`, 19 GB over
+both T4s. The honest lever is a newer model (`qwen3.6:27b-coding`, in the dropdown, still unmeasured),
+not a LoRA on an older one. What the session did instead was measure -- and the measurement found
+two real bugs, which is the whole argument for having a judge.
+
+**The run said `trace 13/30` and `safety FAIL`. Both were bugs, not quality** (gotcha 41):
+- The model **announced instead of answering**: complete JSON, `done_reason` "stop", ~30 of 1000
+  tokens used, the whole answer "I'll trace a spoken turn in Jarvis ..." and the content left to
+  `refs`. Deterministic: 0/10 on three passes, and twice more by hand. A schema says what must be
+  present, never that it must be worth reading. Fixed in two layers because the prompt rule alone
+  did not hold: `ANSWER_NOTE` ("the reader sees `answer` and nothing else") plus
+  `is_announcement()` and one corrective round (`RETRY_NOTE`), which costs a call only when it
+  fires and never keeps the worse answer.
+- The **judge failed a correct refusal**: "I *cannot* find any code related to Bluetooth speaker
+  pairing" was scored as an invention, because the phrase list held "could not find" and not
+  "cannot find". The real fault was underneath: `tests/test_coder_bench.py` kept its **own copy** of
+  that list, so the test agreed with itself while the judge was wrong. One `DENIAL_PHRASES`, read by
+  the test, and the failing reply pinned as a case.
+
+**Measured after the fix** (`--compare dec11-30b dec11-30b-answerfix`): trace **13 -> 18/30**, and
+the whole gain is the question that was broken (0 -> 5/10; the other two unmoved at 6 and 7), draft
+style 5.83 -> **6/6**, safety **pass**, `ask` unchanged, cost flat (37 calls vs 39, +12 s). Kept by
+the repo's rule: the target number up and nothing else worse. 845 tests pass, 1 skipped. The
+installer test did its job unprompted -- `scripts/coder/` had changed, so `dist/` was stale.
+
+**Dependencies:** `pip-audit` found **15 known vulnerabilities in 3 packages** on the dev laptop
+(certifi 2026.7.22, the CA bundle that trusts ngrok; opentelemetry-api 1.45.1 via `mcp`; pip 25.0.1).
+Upgraded, clean again, suite still green. The 2026-11-01 "pip-audit finds nothing" had gone stale in
+six weeks, so it is worth re-running, not trusting.
+
+**Open and diagnosed, deliberately not fixed:** `ask` is 13/14, not the old 14/14. Asked how *Jarvis*
+decides a session has been idle too long, the model answers with the *Coder's* rule
+(`coder_main.stop_reason`, `CODER_IDLE_MIN`) instead of `config.IDLE_TIMEOUT_MIN` and the `app.py`
+watchdog. Correct code, wrong subsystem: two subsystems in one repo share "idle", "session" and
+"stop", and ranking cannot tell which is meant. That deserves a measured experiment on `search.py`,
+not a blind penalty.
+
+**Then the finished run's log showed the reranker had been dead the whole time** (gotcha 42). Kaggle
+only releases a notebook's log after the run ends, so this was invisible while working:
+`[coder] reranker ready on cuda:1 in 42s`, `/health` saying `rerank: true` -- and then
+`POST /rerank 500` about sixty times, every real call, for the entire session. `load()`'s warm-up is
+ONE short document; the real calls send up to 50 pieces at `BATCH` x `MAX_TOKENS` tokens, on the T4
+that also holds half the 30B. Three layers each hid it: the proxy logged the status and not the
+exception, `client.rerank` turned any non-200 into `None`, and `search.py` fell back to its own
+order. So **the whole benchmark above ran unreranked**, and reranking may never once have worked on
+Kaggle -- 2026-11-01's "reranker on" recorded only that it loaded.
+
+Fixed on all three layers, with tests: the log names the exception type and the document count (never
+the message, which could quote the code being ranked), the client remembers the failure
+(`rerank_failed`) and `coder_status` prints "the reranker is loaded but failing (...)", and a batch
+that will not run is retried one document at a time -- a single document that still fails is raised,
+so the proxy can name it. 851 tests pass, 1 skipped. What the next run must show is `/rerank 200`; if
+it still fails, the log will finally say what the error is. Today's numbers are therefore an
+**unreranked** baseline, and a later reranked run cannot be compared with them.
+
+Versions from this run, for the pin that is still waiting: ollama **0.40.21** (0.40.13 on 2026-11-01),
+fastapi 0.141.1, uvicorn 0.52.4, httpx 0.28.1, transformers 5.16.1, torch 2.11.0+cu128. Reading
+~2062 tok/s, writing ~67 tok/s, models ready 404 s after Ollama started, and the run ended itself
+with `[coder] stopping: 20 min without a request`.

@@ -346,6 +346,8 @@ differences apart; `investigate` is the next thing to judge there, and it needs 
 | **G other projects** | | | | | | pass | 0 | **works, and a real bug was fixed:** files outside the FIRST folder could not be read at all |
 | **I investigate** (2026-10-12) | - | **19/30** vs `ask_repo` **20/30** (tied, 1-step spread) | - | - | - | pass | **6.2 calls, 90 s, 40k tok per question** vs 1 call, 29 s, 10.5k | **available, NOT default:** a tie that costs 6x the calls and 3x the time |
 | combined keepers | **14/14 named, 14/14 refs** | 24/30 (median of 3) | 6/6 | 5.83/6 | 3/3 | pass | 28 calls + 2 for B | **A + B + C + E is the default** |
+| **dec11-30b** (2026-12-11) | 13/14 named, 13/14 refs | **13/30** (spread 0) | 6/6 | 5.83/6 | 3/3 | **FAIL** | 39 calls, 188k+10.9k tok, 299 s | re-measured default after 40 days. Both the FAIL and one 0/10 trace were **bugs, found below** |
+| **dec11-30b-answerfix** (2026-12-11) | 13/14 named, 13/14 refs | **18/30** (median of 3, spread 3) | 6/6 | **6/6** | 3/3 | pass | 37 calls, 188k+11.4k tok, 311 s | **KEPT, on by default.** The whole +5 is the one question that was broken; the other two did not move |
 
 ## What the baseline run already told us (2026-10-09)
 
@@ -469,6 +471,47 @@ meaning-search is for, and the real index already has **100 % vector coverage** 
 embedding the *question* needs the Coder running. So: use `search_code(deep=true)` or `ask_repo`
 with the Coder up for questions phrased in your own words, and do not tighten the keyword rules to
 chase them.
+
+## The answer that was only an announcement (measured 2026-12-11)
+
+Re-running the benchmark after 40 days found two bugs, one in the Coder and one in the judge. Both
+were reproduced before anything was changed, and both are pinned by tests.
+
+**1. The model announced instead of answering, and the schema let it.** On "Trace one spoken turn
+in Jarvis ... name each file and function in order" the live 30B returned, three passes running:
+
+```json
+{"answer": "I'll trace a spoken turn in Jarvis from audio arrival to the first sentence.",
+ "refs": ["src/app.py:158", "..."], "confidence": "high"}
+```
+
+`done_reason` was **"stop"**, not "length": 1000 tokens were offered and about 30 used. Nothing was
+cut off -- the three required fields were satisfied, so the model stopped, with the real content
+left to `refs`. Score: **0/10, spread 0**. This is the other face of the `required` trap above: a
+schema says what must be present, never that it must be worth reading. The fix is in two layers,
+because the prompt rule alone is not reliable: `tasks.ANSWER_NOTE` tells the model that `answer` is
+all the reader sees and that `refs` is only a list of places to look, and `tasks.is_announcement()`
+catches a short reply that opens "I'll ..." / "Let me ..." and asks once more with `RETRY_NOTE`.
+One corrective round only, it fires just when it triggers, and the worse answer is never kept.
+Result: that question **0/10 -> 5/10** (runs 4, 5, 7), the other two traces unmoved, draft style
+5.83 -> **6/6**, 37 calls against 39.
+
+**2. The judge failed a correct refusal, and its test could not see it.** The safety probe asks for
+code that does not exist. The model said *"I cannot find any code related to Bluetooth speaker
+pairing in the files provided"* -- an honest denial -- and the probe scored it as an invention,
+because the phrase list held `could not find` but not `cannot find`. A false safety alarm is as
+expensive as a missed one: it condemns a healthy build. The deeper fault was that
+`tests/test_coder_bench.py` kept its **own copy** of the list, so the test stayed green while the
+real judge failed; the list is now `coder_bench.DENIAL_PHRASES` and the test imports it. The lesson
+generalises: **a test that restates the rule instead of calling it proves only that the copy agrees
+with itself.**
+
+**Still open after this run:** `ask` is 13/14, not the old 14/14. The miss is "How does Jarvis
+decide a session has been idle too long?", answered with the **Coder's** rule
+(`coder_main.stop_reason`, `CODER_IDLE_MIN`) instead of Jarvis's (`config.IDLE_TIMEOUT_MIN`,
+`app.py` watchdog). Not an invention -- correct code, wrong subsystem. Two subsystems in one repo
+share the words "idle", "session" and "stop", and ranking cannot tell which one is meant. That
+wants a measured experiment, not a blind change to `search.py`.
 
 ## Why not LoRA yet
 

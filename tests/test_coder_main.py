@@ -211,6 +211,47 @@ def test_reranker_that_cannot_load_gives_none_not_an_error(monkeypatch, capsys):
     assert "no reranker" in capsys.readouterr().out
 
 
+# --- a loaded reranker that fails on every real call (Kaggle, 2026-12-11) -----------------------
+# load()'s warm-up is ONE short document, so the run printed "reranker ready" and then answered
+# /rerank with 500 sixty times. A batch of BATCH x MAX_TOKENS shares cuda:1 with half the 30B.
+class OneAtATimeReranker(coder_rerank.Reranker):
+    """A reranker whose batches of more than one document always fail."""
+
+    def __init__(self, fails_above=1):
+        self.fails_above, self.calls, self.freed = fails_above, [], 0
+
+    def _score(self, query, documents):
+        self.calls.append(len(documents))
+        if len(documents) > self.fails_above:
+            raise RuntimeError("CUDA out of memory")
+        return [0.5] * len(documents)
+
+    def _free(self):
+        self.freed += 1
+
+
+def test_a_batch_that_does_not_fit_is_retried_one_document_at_a_time():
+    r = OneAtATimeReranker()
+    docs = ["a", "b", "c", "d", "e"]
+    assert r(("q"), docs) == [0.5] * 5                      # a score for every document, in order
+    assert r.calls[0] == coder_rerank.BATCH                 # the fast path is tried first
+    assert r.calls[1:5] == [1, 1, 1, 1] and r.freed == 1    # then one at a time, after a cache free
+    assert len(r.calls) == 6                                # the last group of 1 needs no retry
+
+
+def test_a_single_document_that_still_fails_is_raised_not_hidden():
+    """A silent fallback to unranked search is what hid this bug for a month."""
+    r = OneAtATimeReranker(fails_above=0)
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        r("q", ["a", "b"])
+
+
+def test_a_batch_that_fits_is_never_split():
+    r = OneAtATimeReranker(fails_above=coder_rerank.BATCH)
+    assert r("q", ["a", "b", "c", "d"]) == [0.5] * 4
+    assert r.calls == [coder_rerank.BATCH] and r.freed == 0
+
+
 # --- free-limit warning (owner's request: tell me before it stops) --------------------------------
 def meters(day_fraction=0.0, requests_fraction=0.0):
     from budget import Meter

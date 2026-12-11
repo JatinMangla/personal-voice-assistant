@@ -33,20 +33,40 @@ class Reranker:
         self.prefix = tokenizer.encode(PREFIX, add_special_tokens=False)
         self.suffix = tokenizer.encode(SUFFIX, add_special_tokens=False)
 
+    def _score(self, query: str, documents: list[str]) -> list[float]:
+        pairs = [format_pair(query, d) for d in documents]
+        room = MAX_TOKENS - len(self.prefix) - len(self.suffix)
+        ids = [self.prefix + self.tokenizer.encode(p, add_special_tokens=False)[:room] + self.suffix
+               for p in pairs]
+        batch = self.tokenizer.pad({"input_ids": ids}, padding=True, return_tensors="pt")
+        batch = {k: v.to(self.device) for k, v in batch.items()}
+        with self.torch.no_grad():
+            logits = self.model(**batch).logits[:, -1, :]
+        pair = self.torch.stack([logits[:, self.no], logits[:, self.yes]], dim=1)
+        return self.torch.nn.functional.softmax(pair.float(), dim=1)[:, 1].tolist()
+
     def __call__(self, query: str, documents: list[str]) -> list[float]:
+        """Scores for every document, in order. A batch that will not run is retried one document
+        at a time: `load()`'s warm-up is a single short document, so a run can pass it and then
+        fail every real call (30 pieces of up to MAX_TOKENS each, on the T4 that also holds half
+        the 30B). A single document that still fails is raised: the proxy then names it in the log
+        instead of a silent fallback to unranked search."""
         scores: list[float] = []
         for i in range(0, len(documents), BATCH):
-            pairs = [format_pair(query, d) for d in documents[i:i + BATCH]]
-            room = MAX_TOKENS - len(self.prefix) - len(self.suffix)
-            ids = [self.prefix + self.tokenizer.encode(p, add_special_tokens=False)[:room] + self.suffix
-                   for p in pairs]
-            batch = self.tokenizer.pad({"input_ids": ids}, padding=True, return_tensors="pt")
-            batch = {k: v.to(self.device) for k, v in batch.items()}
-            with self.torch.no_grad():
-                logits = self.model(**batch).logits[:, -1, :]
-            pair = self.torch.stack([logits[:, self.no], logits[:, self.yes]], dim=1)
-            scores += self.torch.nn.functional.softmax(pair.float(), dim=1)[:, 1].tolist()
+            group = documents[i:i + BATCH]
+            try:
+                scores += self._score(query, group)
+            except Exception:
+                if len(group) == 1:
+                    raise
+                self._free()
+                for one in group:
+                    scores += self._score(query, [one])
         return scores
+
+    def _free(self) -> None:
+        if self.device.startswith("cuda"):
+            self.torch.cuda.empty_cache()
 
 
 def load(device: str = "cuda:1"):

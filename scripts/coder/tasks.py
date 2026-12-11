@@ -208,11 +208,38 @@ def chunk_block(chunks: list[dict]) -> str:
                       for c in chunks)
 
 
+# Measured 2026-12-11: on "Trace one spoken turn ... name each file and function in order" the model
+# returned complete JSON (done_reason "stop", 1000 tokens offered and 30 used) whose whole answer was
+# "I'll trace a spoken turn in Jarvis ..." -- an announcement, with the real content left in `refs`.
+# Deterministic: 0/10 on three benchmark passes. The required fields were satisfied, so it stopped.
+ANSWER_NOTE = ("\nThe reader sees `answer` and nothing else: it must hold the whole answer. Never"
+               " announce what you are about to do (\"I'll trace...\", \"Let me look at...\") and"
+               " never leave the content to `refs`, which is only a list of places to look.")
+
+
 def ask_prompt(question: str, chunks: list[dict], may_ask: bool = False,
                notes: list[dict] | None = None) -> str:
     user = chunk_block(chunks) + notes_block(notes or [])
-    user += f"\n\nQuestion: {question}\nAnswer from the files above."
+    user += f"\n\nQuestion: {question}\nAnswer from the files above." + ANSWER_NOTE
     return user + (NEED_NOTE if may_ask else "")
+
+
+# An answer this short that opens like a preamble is an announcement, not an answer. Kept narrow on
+# purpose: a real answer of a few words ("It is set in src/config.py:72.") must not be retried.
+_ANNOUNCEMENT = re.compile(
+    r"^(i'?ll|i will|let me|i'?m going to|i am going to|here'?s how i|first,? let me)\b", re.I)
+ANNOUNCEMENT_MAX_CHARS = 400
+
+
+def is_announcement(answer: str) -> bool:
+    """True when the model said what it was about to do instead of doing it."""
+    text = answer.strip()
+    return bool(text) and len(text) <= ANNOUNCEMENT_MAX_CHARS and bool(_ANNOUNCEMENT.match(text))
+
+
+RETRY_NOTE = ("\n\nYour last reply only said what you were about to do. Write the answer itself this"
+              " time, in `answer`: the steps in order, each with the file and the function that does"
+              " it, from the files above.")
 
 
 def _ask_result(data: dict, client) -> dict:
@@ -231,7 +258,16 @@ def ask(client, question: str, chunks: list[dict], repo_map: str = "", may_ask: 
     user = ask_prompt(question, chunks, may_ask, notes)
     schema = ASK_SCHEMA_WITH_NEED if may_ask else ASK_SCHEMA
     data = parse_json(client.chat(_messages(user, repo_map), schema, max_tokens=ASK_TOKENS))
-    return _ask_result(data, client)
+    result = _ask_result(data, client)
+    # The prompt rule is not enough on its own: one corrective round when it announced anyway. It
+    # costs a call only when it triggers, and the worse answer is never kept.
+    if is_announcement(result["answer"]) and not result["need"]:
+        data = parse_json(client.chat(_messages(user + RETRY_NOTE, repo_map), ASK_SCHEMA,
+                                      max_tokens=ASK_TOKENS))
+        second = _ask_result(data, client)
+        if second["answer"] and not is_announcement(second["answer"]):
+            return second
+    return result
 
 
 def ask_again(client, question: str, chunks: list[dict], extra: list[dict], repo_map: str = "",

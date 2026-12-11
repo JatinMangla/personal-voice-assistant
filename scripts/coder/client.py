@@ -83,6 +83,7 @@ class CoderClient:
         self._refused_until = 0.0
         self._refused_text = ""
         self._rerank_missing = False
+        self.rerank_failed = ""                    # the exception type of the last /rerank 500
         self.key = key
         self.last_done_reason: str | None = None   # "length" = the last answer was cut off
         self.limit_warning: dict | None = None     # what /health last said about the free limits
@@ -189,9 +190,22 @@ class CoderClient:
             self._rerank_missing = True       # not loaded on this run: don't ask again
             return None
         if resp.status_code != 200:
+            # A 500 here used to be silent: search fell back to its own order and nothing, on either
+            # side, said the reranker was dead. One run reranked NOTHING for 20 minutes that way.
+            self.rerank_failed = self._error_type(resp)
             return None
         try:
             scores = resp.json().get("scores")
         except (ValueError, AttributeError):
             return None
         return scores if isinstance(scores, list) and len(scores) == len(documents) else None
+
+    @staticmethod
+    def _error_type(resp) -> str:
+        """The exception type the Coder named, for `coder_status`. Never the message."""
+        try:
+            said = str(resp.json().get("error", ""))
+        except (ValueError, AttributeError):
+            said = ""
+        kind = said.replace("rerank failed:", "").strip()
+        return kind if kind.isidentifier() else f"HTTP {resp.status_code}"
